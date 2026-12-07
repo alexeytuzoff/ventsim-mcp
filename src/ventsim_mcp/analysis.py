@@ -106,6 +106,8 @@ def sensitivity(model: vsm.Model, targets: list[str] | None = None, runs: int = 
     Confidence is the share of runs whose flow lies within 5 % of the mean."""
     if runs < 2 or runs > 1000:
         raise ValueError("runs must be between 2 and 1000")
+    if not (0 < spread_pct < 100):
+        raise ValueError("spread_pct must be between 0 and 100 (exclusive)")
     rng = random.Random(seed)
     base = solver.solve(model)
     uids = list(base["uid"])

@@ -103,6 +103,10 @@ def optimize_fans(model: vsm.Model, fans: list[str] | None = None, limits: dict 
     if not min_flow and not strict:
         raise ValueError("give min_flow (airflow each named airway must keep, m3/s) or strict=True: "
                          "without a requirement the lowest speed always wins")
+    if step <= 0:
+        raise ValueError("step must be positive")
+    if min_speed <= 0 or max_speed < min_speed:
+        raise ValueError("min_speed must be positive and <= max_speed")
     base = {model.value(r, "Unique No"): model.num(r, "Fan Speed", 100.0) or 100.0 for r in model.rows()
             if model.value(r, "Unique No") in tune}
     grid = [min_speed + i * step for i in range(int(round((max_speed - min_speed) / step)) + 1)]

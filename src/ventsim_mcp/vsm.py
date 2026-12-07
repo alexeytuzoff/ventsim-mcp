@@ -12,6 +12,7 @@ display units chosen in the program.
 from __future__ import annotations
 
 import gzip
+import io
 import os
 import re
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from typing import Iterable
 
 EOL = "\r\n"
 ENCODING = "latin-1"  # byte-transparent, so unknown text survives a round trip
+MAX_RAW_BYTES = 64 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 
 
 @dataclass
@@ -86,9 +89,16 @@ class Model:
 
 def read_lines(path: str) -> list[str]:
     with open(path, "rb") as f:
-        raw = f.read()
+        raw = f.read(MAX_RAW_BYTES + 1)
+    if len(raw) > MAX_RAW_BYTES:
+        raise ValueError(f"Ventsim file exceeds maximum allowed size ({MAX_RAW_BYTES} bytes)")
     if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+            raw = gz.read(MAX_DECOMPRESSED_BYTES + 1)
+        if len(raw) > MAX_DECOMPRESSED_BYTES:
+            raise ValueError(
+                f"decompressed Ventsim file exceeds maximum allowed size ({MAX_DECOMPRESSED_BYTES} bytes)"
+            )
     return raw.decode(ENCODING).split(EOL)
 
 
@@ -117,10 +127,18 @@ def parse(path: str) -> Model:
     return m
 
 
-def dump(model: Model, path: str) -> None:
+def dump(model: Model, path: str, *, exclusive: bool = False) -> None:
     data = EOL.join(model.lines).encode(ENCODING)
-    with open(path, "wb") as f:
-        f.write(gzip.compress(data, mtime=0))
+    payload = gzip.compress(data, mtime=0)
+    if exclusive:
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        fd = os.open(path, flags, 0o666)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+    else:
+        with open(path, "wb") as f:
+            f.write(payload)
 
 
 # ---- airway view ---------------------------------------------------------

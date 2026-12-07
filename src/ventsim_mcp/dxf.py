@@ -4,9 +4,11 @@ from __future__ import annotations
 from . import vsm
 
 
-def export_airways_dxf(model: vsm.Model, out_path: str, layer: str = "VENTSIM_AIRWAYS") -> int:
+def export_airways_dxf(model: vsm.Model, out_path: str, layer: str = "VENTSIM_AIRWAYS",
+                       *, exclusive: bool = False) -> int:
     """Write every airway of the simulated stage as a LINE from its end 1 to end 2
     (X1,Y1,Z1 -> X2,Y2,Z2, metres). Returns the number of lines written."""
+    import os
     try:
         import ezdxf
     except ImportError as e:  # pragma: no cover
@@ -23,7 +25,14 @@ def export_airways_dxf(model: vsm.Model, out_path: str, layer: str = "VENTSIM_AI
         p2 = (model.num(r, "X2"), model.num(r, "Y2"), model.num(r, "Z2"))
         msp.add_line(p1, p2, dxfattribs={"layer": layer})
         n += 1
-    doc.saveas(out_path)
+    if exclusive:
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        fd = os.open(out_path, flags, 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            doc.write(stream)
+    else:
+        doc.saveas(out_path)
     return n
 
 
@@ -49,12 +58,12 @@ def read_dxf_segments(dxf_path: str, layers: list[str] | None = None,
         elif t == "LWPOLYLINE":
             z = e.dxf.elevation if e.dxf.hasattr("elevation") else 0.0
             pts = [(x, y, z) for x, y in e.get_points("xy")]
-            if e.closed:
+            if e.closed and pts:
                 pts.append(pts[0])
             pairs = list(zip(pts, pts[1:]))
         elif t == "POLYLINE":
             pts = [tuple(v.dxf.location) for v in e.vertices]
-            if e.is_closed:
+            if e.is_closed and pts:
                 pts.append(pts[0])
             pairs = list(zip(pts, pts[1:]))
         else:
