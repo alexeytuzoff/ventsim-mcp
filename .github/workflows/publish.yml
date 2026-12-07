@@ -10,12 +10,15 @@ on:
 jobs:
   pypi:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -25,6 +28,7 @@ jobs:
   mcp-registry:
     needs: pypi
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       id-token: write
       contents: read
@@ -32,6 +36,8 @@ jobs:
       MCP_PUBLISHER_VERSION: v1.8.1
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
       - name: Download and verify mcp-publisher
         run: |

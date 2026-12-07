@@ -1,19 +1,175 @@
 """MCP server exposing Ventsim .vsm model files to an AI assistant."""
 from __future__ import annotations
 
+import argparse
+from collections import OrderedDict, defaultdict
 import copy
 import csv
 import io
+import json
+import math
 import os
-from collections import defaultdict
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from . import checks, optimize, calib, design, edit, escape, render, solver, thermo, vsm
 
-mcp = FastMCP("ventsim")
+MAX_CACHE_MODELS = 16
+WRITE_TOOLS = frozenset({
+    "render_network", "export_csv", "edit_airways", "fix_model",
+    "add_airways", "write_results", "import_dxf", "export_dxf",
+})
+_READ_ONLY_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+)
+_WRITE_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False,
+)
+_TOOL_FUNCS: dict[str, object] = {}
 
-_cache: dict[str, tuple[float, vsm.Model]] = {}
+
+class _VentsimFastMCP(FastMCP):
+    """FastMCP subclass attaching read-only/write ToolAnnotations automatically."""
+
+    def tool(self, *args, **kwargs):
+        base_tool = super().tool
+
+        def decorator(fn):
+            is_write = fn.__name__ in WRITE_TOOLS
+            opts = dict(kwargs)
+            opts.setdefault("annotations", _WRITE_ANNOTATIONS if is_write else _READ_ONLY_ANNOTATIONS)
+            _TOOL_FUNCS[fn.__name__] = fn
+            return base_tool(*args, **opts)(fn)
+
+        return decorator
+
+
+mcp = _VentsimFastMCP("ventsim")
+
+_cache: OrderedDict[str, tuple[float, vsm.Model]] = OrderedDict()
+
+
+def _parse_bool_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def _parse_roots_env() -> tuple[Path, ...]:
+    raw = os.environ.get("VENTSIM_ALLOWED_ROOTS", "").strip()
+    if not raw:
+        return ()
+    return tuple(Path(os.path.realpath(os.path.expanduser(p))) for p in raw.split(os.pathsep) if p.strip())
+
+
+_ALLOW_WRITE: bool = _parse_bool_env("VENTSIM_ALLOW_WRITE")
+_ALLOWED_ROOTS: tuple[Path, ...] = _parse_roots_env()
+
+
+def _sync_mcp_tools() -> None:
+    """Expose write tools on the MCP server only when write mode is enabled."""
+    for name in sorted(WRITE_TOOLS):
+        fn = _TOOL_FUNCS.get(name)
+        if fn is None:
+            continue
+        if _ALLOW_WRITE:
+            try:
+                mcp.remove_tool(name)
+            except Exception:
+                pass
+            mcp.add_tool(fn, annotations=_WRITE_ANNOTATIONS)
+        else:
+            try:
+                mcp.remove_tool(name)
+            except Exception:
+                pass
+
+
+def configure(*, allow_write: bool | None = None,
+              allowed_roots: list[str] | tuple[str, ...] | None = None) -> None:
+    """Configure runtime write policy and optional allowed root directories."""
+    global _ALLOW_WRITE, _ALLOWED_ROOTS
+    if allow_write is not None:
+        _ALLOW_WRITE = bool(allow_write)
+    if allowed_roots is not None:
+        _ALLOWED_ROOTS = tuple(
+            Path(os.path.realpath(os.path.expanduser(str(r)))) for r in allowed_roots if str(r).strip()
+        )
+    _sync_mcp_tools()
+
+
+def _require_write() -> None:
+    if not _ALLOW_WRITE:
+        raise PermissionError(
+            "write tools are disabled in read-only mode; pass --allow-write or set VENTSIM_ALLOW_WRITE=1"
+        )
+
+
+def _check_allowed_roots(resolved: Path) -> None:
+    if not _ALLOWED_ROOTS:
+        return
+    norm_target = Path(os.path.normcase(str(resolved)))
+    if not any(norm_target.is_relative_to(Path(os.path.normcase(str(root)))) for root in _ALLOWED_ROOTS):
+        raise PermissionError(f"path {resolved} is outside allowed root(s)")
+
+
+def _resolve_read_path(path: str) -> str:
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ValueError("invalid file path")
+    real = Path(os.path.realpath(os.path.abspath(os.path.expanduser(path))))
+    _check_allowed_roots(real)
+    return str(real)
+
+
+def _resolve_write_path(src_path: str | None, out_path: str,
+                        allowed_exts: tuple[str, ...]) -> tuple[str | None, str]:
+    _require_write()
+    if not isinstance(out_path, str) or not out_path.strip() or "\x00" in out_path:
+        raise ValueError("invalid output file path")
+    src = _resolve_read_path(src_path) if src_path is not None else None
+    expanded = os.path.abspath(os.path.expanduser(out_path))
+    if not any(expanded.lower().endswith(ext) for ext in allowed_exts):
+        raise ValueError(f"out_path must end with {' or '.join(allowed_exts)}")
+    parent = Path(os.path.realpath(os.path.dirname(expanded) or "."))
+    dst = parent / os.path.basename(expanded)
+    _check_allowed_roots(parent)
+    _check_allowed_roots(dst)
+    dst_str = str(dst)
+    if src is not None and os.path.normcase(os.path.realpath(dst_str)) == os.path.normcase(src):
+        raise ValueError("out_path must differ from the source file")
+    if os.path.lexists(dst_str):
+        raise ValueError("out_path already exists; choose a new file name")
+    return src, dst_str
+
+
+def _write_new_text(dst: str, text: str, *, encoding: str = "utf-8",
+                    newline: str | None = None) -> None:
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    fd = os.open(dst, flags, 0o666)
+    with os.fdopen(fd, "w", encoding=encoding, newline=newline) as f:
+        f.write(text)
+
+
+def _csv_safe_cell(value: str) -> str:
+    """Neutralize spreadsheet formula prefixes while preserving negative numeric values."""
+    s = str(value)
+    stripped = s.lstrip(" ")
+    if not stripped:
+        return s
+    first = stripped[0]
+    if first in ("=", "+", "@", "\t", "\r"):
+        return "'" + s
+    if first == "-":
+        try:
+            v = float(stripped)
+            if math.isfinite(v):
+                return s
+        except ValueError:
+            pass
+        return "'" + s
+    return s
+
 
 # SI value * factor = imperial value (US mining practice)
 _FT, _INWG = 3.28084, 0.00401463
@@ -45,14 +201,18 @@ def _to_units(w: dict, units: str) -> dict:
 
 
 def _load(path: str, stage: int | None = None) -> vsm.Model:
-    path = os.path.abspath(os.path.expanduser(path))
+    path = _resolve_read_path(path)
     mtime = os.path.getmtime(path)
     hit = _cache.get(path)
     if hit and hit[0] == mtime:
+        _cache.move_to_end(path)
         model = hit[1]
     else:
         model = vsm.parse(path)
         _cache[path] = (mtime, model)
+        _cache.move_to_end(path)
+        while len(_cache) > MAX_CACHE_MODELS:
+            _cache.popitem(last=False)
     if stage is None:
         return model
     present = {k for b in vsm._stage_bits(model) for k in range(31) if b >> k & 1}
@@ -613,34 +773,28 @@ def render_network(path: str, out_path: str, view: str = "plan", color_by: str =
     airway field, e.g. 'Velocity m/s', 'Quantity', 'Pressure Branch'. Line width follows
     airflow, fans are circles, airways in 'highlight' (Unique No, e.g. from trace_airflow)
     are drawn on top in magenta. Hover an airway for its values. Never overwrites a file."""
-    dst = os.path.abspath(os.path.expanduser(out_path))
-    if not dst.lower().endswith(".svg"):
-        raise ValueError("out_path must end with .svg")
-    if os.path.exists(dst):
-        raise ValueError("out_path already exists; choose a new file name")
-    text, n = render.svg(_load(path), view, color_by, {str(u) for u in (highlight or [])}, width_px)
-    with open(dst, "w", encoding="utf-8") as f:
-        f.write(text)
+    src, dst = _resolve_write_path(path, out_path, (".svg",))
+    text, n = render.svg(_load(src), view, color_by, {str(u) for u in (highlight or [])}, width_px)
+    _write_new_text(dst, text, encoding="utf-8")
     return f"{n} airways drawn to {dst}"
 
 
 @mcp.tool()
 def export_csv(path: str, out_path: str, columns: list[str] | None = None) -> str:
-    """Write airways to a CSV file. 'columns' may name any column of the .vsm table;
-    by default the common fields are exported."""
-    m = _load(path)
-    out_path = os.path.abspath(os.path.expanduser(out_path))
+    """Write airways to a new CSV file (never overwrites an existing file). 'columns' may
+    name any column of the .vsm table; by default the common fields are exported."""
+    src, dst = _resolve_write_path(path, out_path, (".csv",))
+    m = _load(src)
     cols = columns or list(vsm.BASIC_FIELDS)
     for c in cols:
         m.col(c)
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
-    w.writerow(cols)
+    w.writerow([_csv_safe_cell(c) for c in cols])
     for r in m.rows():
-        w.writerow([m.value(r, c) for c in cols])
-    with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
-        f.write(buf.getvalue())
-    return f"{len(m.row_indexes)} airways written to {out_path}"
+        w.writerow([_csv_safe_cell(m.value(r, c)) for c in cols])
+    _write_new_text(dst, buf.getvalue(), encoding="utf-8-sig", newline="")
+    return f"{len(m.row_indexes)} airways written to {dst}"
 
 
 @mcp.tool()
@@ -741,7 +895,7 @@ def edit_airways(path: str, out_path: str, edits: list[dict]) -> str:
         cells[m.col(e["field"])] = value
         m.lines[m.row_indexes[n]] = "\t".join(cells)
     before = checks.check(vsm.parse(src), limit=10 ** 6)
-    vsm.dump(m, dst)
+    vsm.dump(m, dst, exclusive=True)
     after = checks.check(vsm.parse(dst), limit=10 ** 6)
     new = _new_issues(before, after)
     msg = f"{len(edits)} edit(s) written to {dst}"
@@ -818,7 +972,7 @@ def fix_model(path: str, out_path: str, fixes: list[str] | None = None) -> dict:
     m = vsm.parse(src)
     before = checks.check(m)
     done = checks.fix(m, kinds)
-    vsm.dump(m, dst)
+    vsm.dump(m, dst, exclusive=True)
     after = checks.check(vsm.parse(dst))
     return {"written": dst, "changed": done,
             "before": {**before["errors"], **before["warnings"]},
@@ -826,12 +980,8 @@ def fix_model(path: str, out_path: str, fixes: list[str] | None = None) -> dict:
 
 
 def _out_path(path: str, out_path: str) -> tuple[str, str]:
-    src = os.path.abspath(os.path.expanduser(path))
-    dst = os.path.abspath(os.path.expanduser(out_path))
-    if src == dst:
-        raise ValueError("out_path must differ from the source file")
-    if os.path.exists(dst):
-        raise ValueError("out_path already exists; choose a new file name")
+    src, dst = _resolve_write_path(path, out_path, (".vsm",))
+    assert src is not None
     return src, dst
 
 
@@ -851,21 +1001,19 @@ def add_airways(path: str, out_path: str, airways: list[dict]) -> dict:
     new = [edit.add_airway(m, str(a["like"]), a["start"], a["end"], str(a.get("name", "")),
                            a.get("width"), a.get("height"), tuple(a.get("open_ends") or ()))
            for a in airways]
-    vsm.dump(m, dst)
-    check = vsm.parse(dst)
-    ends = dict(zip((check.value(r, "Unique No") for r in check.rows()), vsm.node_ids(check)))
+    ends = dict(zip((m.value(r, "Unique No") for r in m.rows()), vsm.node_ids(m)))
     deg: dict[int, int] = defaultdict(int)
     for a_, b_ in ends.values():
         deg[a_] += 1
         deg[b_] += 1
-    dups = checks.check(check, limit=10 ** 6).get("duplicate", [])
+    dups = checks.check(m, limit=10 ** 6).get("duplicate", [])
     dup_new = [d["Unique No"] for d in dups if set(d["Unique No"]) & set(new)]
     if dup_new:
-        os.remove(dst)
         raise ValueError(
             f"airway(s) {dup_new} would join the same two junctions as an existing airway; "
             "Ventsim rejects that as a duplicate. For a twin drive set 'Pathways' on the "
             "existing airway with edit_airways, or give the new airway its own route.")
+    vsm.dump(m, dst, exclusive=True)
     return {"written": dst, "new_unique_no": new,
             "ends_joined": {u: [deg[k] > 1 for k in ends[u]] for u in new}}
 
@@ -1203,18 +1351,10 @@ def write_results(path: str, out_path: str, resistance_scale: dict[str, float] |
                 if col in m._col:
                     cells[m.col(col)] = f"{t[key]:.7g}"
         m.lines[m.row_indexes[n]] = "	".join(cells)
-    vsm.dump(m, dst)
+    vsm.dump(m, dst, exclusive=True)
     return {"written": dst, "airways": len(flow), "reversed": int(reversed_),
             "airflow": "simulated" if airflow == "simulated" else "what_if solver",
             "temperatures": bool(temps), "converged": sol["residual"] < 0.05}
-
-
-def main() -> None:
-    mcp.run()
-
-
-if __name__ == "__main__":
-    main()
 
 
 @mcp.tool()
@@ -1352,7 +1492,7 @@ def compare_survey(path: str, measured: dict[str, float] | None = None,
     from . import survey
     if (measured is None) == (csv_path is None):
         raise ValueError("give exactly one of measured and csv_path")
-    data = survey.read_csv(csv_path) if csv_path else {str(k): float(v) for k, v in measured.items()}
+    data = survey.read_csv(_resolve_read_path(csv_path)) if csv_path else {str(k): float(v) for k, v in measured.items()}
     return survey.compare(_load(path), data, tolerance_pct, min_airflow)
 
 
@@ -1396,7 +1536,9 @@ def import_dxf(path: str, out_path: str, dxf_path: str, like_unique_no: str,
     5 cm join existing airway ends, as in add_airways. Coordinates are taken as metres in
     the model's own system. Needs the optional ezdxf package."""
     from . import dxf
-    segs = dxf.read_dxf_segments(dxf_path, layers)
+    _require_write()
+    safe_dxf = _resolve_read_path(dxf_path)
+    segs = dxf.read_dxf_segments(safe_dxf, layers)
     if not segs:
         raise ValueError("no LINE or polyline segments found (check the layer names)")
     items = [{"like": str(like_unique_no), "start": list(a), "end": list(b),
@@ -1413,6 +1555,50 @@ def export_dxf(path: str, out_path: str) -> str:
     airway, end 1 to end 2, in metres) for AutoCAD or other CAD. Needs the optional ezdxf
     package. Never overwrites the source model."""
     from . import dxf
-    src, dst = _out_path(path, out_path)
-    n = dxf.export_airways_dxf(vsm.parse(src), dst)
+    src, dst = _resolve_write_path(path, out_path, (".dxf",))
+    assert src is not None
+    n = dxf.export_airways_dxf(vsm.parse(src), dst, exclusive=True)
     return f"{n} airways written to {dst}"
+
+
+_sync_mcp_tools()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="ventsim-mcp",
+        description="MCP server for reading and inspecting Ventsim .vsm models (read-only by default).",
+    )
+    parser.add_argument(
+        "--allow-write",
+        action="store_true",
+        default=_parse_bool_env("VENTSIM_ALLOW_WRITE"),
+        help="Enable disk-writing tools (export_csv, render_network, edit/fix/add/write/dxf).",
+    )
+    parser.add_argument(
+        "--root",
+        action="append",
+        dest="roots",
+        default=None,
+        help="Allow file access only inside this directory (repeatable; overrides VENTSIM_ALLOWED_ROOTS).",
+    )
+    parser.add_argument(
+        "--list-tools",
+        action="store_true",
+        help="Print active MCP tool names as JSON and exit.",
+    )
+    args = parser.parse_args(argv)
+    configure(
+        allow_write=args.allow_write,
+        allowed_roots=args.roots if args.roots is not None else [str(r) for r in _parse_roots_env()],
+    )
+    if args.list_tools:
+        import asyncio
+        tools = asyncio.run(mcp.list_tools())
+        print(json.dumps(sorted(t.name for t in tools)))
+        return
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

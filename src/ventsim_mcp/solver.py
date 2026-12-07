@@ -154,6 +154,9 @@ def solve(model: vsm.Model, resistance_scale: dict[str, float] | None = None,
     junctions, and resistance and fan pressure scale with the airway's density. Without
     it the densities saved in the file are kept."""
     resistance_scale = resistance_scale or {}
+    for uid, factor in resistance_scale.items():
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError(f"resistance_scale for airway {uid} must be a positive finite number")
     fan_speed = fan_speed or {}
     fans_off = fans_off or set()
     curves = _curve(model)
@@ -445,6 +448,9 @@ def simulate(model: vsm.Model, iterations: int = 200, tol: float = 5e-3,
     Loose ends are at atmospheric pressure unless Ventsim flagged them as dead ends; air
     is incompressible at 1.2 kg/m3 and natural ventilation is ignored (no heat model)."""
     resistance_scale = resistance_scale or {}
+    for uid, factor in resistance_scale.items():
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError(f"resistance_scale for airway {uid} must be a positive finite number")
     fans_off = fans_off or set()
     fan_speed = fan_speed or {}
     curves = _curve(model)

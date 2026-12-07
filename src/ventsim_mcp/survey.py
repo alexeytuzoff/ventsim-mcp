@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 
 from . import vsm
+
+MAX_CSV_BYTES = 32 * 1024 * 1024
 
 _ID_COLS = ("unique no", "unique_no", "uid", "airway", "id")
 _Q_COLS = ("quantity", "airflow", "airflow_m3s", "q", "measured", "measured_m3s")
@@ -19,6 +22,8 @@ def read_csv(path: str) -> dict[str, float]:
     """Read measurements from a CSV with an airway column (Unique No / uid / airway) and an
     airflow column (Quantity / airflow / q, m3/s) or a velocity column (velocity / v, m/s;
     converted with the airway's area later, marked by a 'v:' prefix in the key)."""
+    if os.path.getsize(path) > MAX_CSV_BYTES:
+        raise ValueError(f"measurement CSV exceeds maximum allowed size ({MAX_CSV_BYTES} bytes)")
     with open(path, newline="", encoding="utf-8-sig") as f:
         sample = f.read(4096)
         f.seek(0)

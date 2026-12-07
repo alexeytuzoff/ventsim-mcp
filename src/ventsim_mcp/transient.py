@@ -54,9 +54,13 @@ def simulate(model: vsm.Model, flow: dict[str, float] | None = None,
         tau.append(V / Q if Q > MIN_Q else np.inf)
     tau_a = np.array(tau)
     moving = np.isfinite(tau_a)
+    if duration_s <= 0:
+        raise ValueError("duration_s must be positive")
     if dt_s is None:
         finite = tau_a[moving]
         dt_s = float(np.clip(np.percentile(finite, 5) if finite.size else 1.0, 0.5, 60.0))
+    elif dt_s <= 0:
+        raise ValueError("dt_s must be positive")
     steps = int(np.ceil(duration_s / dt_s))
     if steps > 200000:
         raise ValueError("too many time steps; raise dt_s or shorten duration_s")

@@ -169,7 +169,9 @@ def add_airway(model: vsm.Model, like: str, start: list[float], end: list[float]
     cells[0] = str(idx)
     _set(model, cells, "Unique No", uid)
     _set(model, cells, "GUID", str(uuid.uuid4()))
-    _set(model, cells, "Branch Name", name.replace("\t", " "))
+    if "\r" in name or "\n" in name or "\t" in name:
+        raise ValueError("airway name must not contain tabs or line breaks")
+    _set(model, cells, "Branch Name", name)
     for c, v in zip(("X1", "Y1", "Z1", "X2", "Y2", "Z2"), pts):
         _set(model, cells, c, _fmt(v))
     for c in ("Entry Node", "Exit Node"):
